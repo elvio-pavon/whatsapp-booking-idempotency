@@ -20,4 +20,9 @@ jobs:
           java-version: "21"
           cache: maven
       - name: Build and test
+        env:
+          # The runner's route to Docker Hub timed out pulling Ryuk. The job VM
+          # is thrown away, so Ryuk is unused, and Postgres comes from the public ECR mirror.
+          TESTCONTAINERS_RYUK_DISABLED: true
+          TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: public.ecr.aws/docker/library/
         run: ./mvnw -B -ntp verify

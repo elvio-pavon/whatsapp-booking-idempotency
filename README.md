@@ -186,7 +186,7 @@ Data lives in the `booking-data` volume. `docker compose down -v` drops it. Flyw
 
 ## Run the tests
 
-The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpine`; they do not use the compose database.
+The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpine`; they do not use the compose database. CI turns Ryuk off and pulls that image from the public ECR mirror, because the GitHub runner's route to Docker Hub timed out.
 
 ```bash
 ./mvnw verify
