@@ -1,2 +1,223 @@
-# whatsapp-booking-idempotency
-Idempotent WhatsApp booking webhook demo in Java / Spring Boot
+# Idempotent WhatsApp booking webhook
+
+A small appointment service that receives [WhatsApp Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api/guides/set-up-webhooks) webhooks and books a slot. The interesting part is delivery, not the calendar: Meta retries, and a retry must not book the same appointment twice or rewind a message from `read` back to `sent`.
+
+Java 21, Spring Boot 3.5, Postgres 16, Flyway, Testcontainers. Outbound WhatsApp sends go through a `WhatsAppSender` interface. The only implementation logs the message and stores a local id. Nothing in this repo calls the Graph API.
+
+## The problem
+
+Webhook providers deliver **at least once**. WhatsApp retries a notification when the endpoint does not answer `200`, and a timeout can produce a duplicate even after a successful handler: the work finished, the acknowledgement was lost, and the same message id shows up again. Those retries are often in flight together, so a check-then-insert (`SELECT` the id, then `INSERT` if missing) loses the race.
+
+Two separate guarantees fall out of that:
+
+1. **Accept quickly.** A slow booking or a slow send keeps the HTTP call open. The provider times out and retries, which creates more duplicates.
+2. **Make the effect idempotent.** The duplicate that still gets in must not create a second booking, and an older delivery status must not overwrite a newer one.
+
+## What the bot does
+
+Seeded openings are `TUE-10`, `TUE-11`, `WED-09`, and `WED-15`. They are fixed rows, so the commands do not depend on today's date.
+
+| Text | Effect |
+| --- | --- |
+| `slots` | Lists openings that have no booking |
+| `confirm CODE` | Books that slot for the sender |
+| anything else | Replies with the command list |
+
+`confirm tue-10` matches `TUE-10`. A second `confirm` for a slot this customer already holds replies that the booking exists. A different customer gets told the slot is taken.
+
+## Design
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Meta as WhatsApp Cloud API
+    participant API as WebhookController
+    participant DB as Postgres
+    participant Worker as InboxWorker
+    participant Book as BookingService
+    participant Send as WhatsAppSender
+
+    Meta->>API: POST /webhook with raw body and signature
+    API->>API: HMAC-SHA256 the raw bytes
+    API->>DB: Insert webhook_deliveries
+    API->>DB: Insert inbound_messages on conflict do nothing
+    API-->>Meta: 200 OK
+    Note over Meta,API: A retry stores another delivery and does not insert a second inbox row
+    Worker->>DB: Claim one RECEIVED row with SKIP LOCKED
+    Worker->>Book: confirm customer and slot
+    Book->>DB: Insert bookings on conflict do nothing
+    Book->>Send: sendText, log only
+    Worker->>DB: Mark the inbox row PROCESSED
+```
+
+### Accept path
+
+`GET /webhook` is the subscription handshake. It returns `hub.challenge` as `text/plain` when `hub.mode` is `subscribe` and `hub.verify_token` matches the configured token. Anything else is `403`.
+
+`POST /webhook` reads the servlet input stream and checks `X-Hub-Signature-256`. The header is `sha256=` plus HMAC-SHA256 of those exact bytes, keyed with the app secret as a UTF-8 string. A missing or wrong signature is `401`, and the body is not stored. The comparison of the digest uses `MessageDigest.isEqual`.
+
+A valid body is parsed, then one transaction:
+
+1. Appends the raw JSON to `webhook_deliveries` (every attempt, including retries).
+2. Inserts each inbound message with `ON CONFLICT (wa_message_id) DO NOTHING`.
+3. Inserts each `sent` / `delivered` / `read` status with `ON CONFLICT (wa_message_id, status, provider_timestamp) DO NOTHING`.
+
+The transaction commits, then the controller returns `200`. Malformed JSON is `400` and is not stored, so a truncated body can be retried. Status values outside `sent`, `delivered`, and `read` (for example `failed`) are ignored and do not fail the rest of the payload.
+
+There is no `SELECT` before those inserts. Two transactions that carry the same message id both try to insert; the unique index admits one row; the other statement affects zero rows and both requests still return `200`.
+
+### Process path
+
+`InboxWorker` polls on a fixed delay (200ms by default). Each tick claims up to `batch-size` inbound rows and the same number of status rows:
+
+```sql
+WITH next AS (
+    SELECT id FROM inbound_messages
+    WHERE status = 'RECEIVED'
+    ORDER BY received_at, id
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE inbound_messages AS m
+SET status = 'PROCESSING', claim_token = :token, attempt_count = m.attempt_count + 1
+FROM next
+WHERE m.id = next.id
+```
+
+The claim transaction commits before the handler runs. The handler transaction books the slot, writes the outbound stub row, and marks the inbox row `PROCESSED` only if `claim_token` still matches. `SKIP LOCKED` is what makes a second worker safe: it will not block on a row another worker already claimed.
+
+If the handler throws, that transaction rolls back (no booking, no outbound row) and a follow-up transaction marks the inbox row `FAILED`. The poller does not pick `FAILED` rows up again. A crash after the claim and before either of those commits leaves the row in `PROCESSING`.
+
+### Booking rules
+
+`bookings` has two unique constraints:
+
+- `(customer_id, slot_id)` so a retried `confirm` for the same person and slot cannot insert a second row
+- `(slot_id)` so two people cannot hold the same opening
+
+The insert is `ON CONFLICT DO NOTHING` with no conflict target, because either index may be the one that fires. The loser then reads the winning row. The same customer gets "you already have this"; a different customer gets "already booked". A customer can still hold two different slots.
+
+### Status rules
+
+```mermaid
+flowchart LR
+    sent["sent rank 1"] --> delivered["delivered rank 2"] --> read["read rank 3"]
+```
+
+`outbound_messages.status_rank` moves only upward. The write is an insert, or an update whose `WHERE` clause requires the stored rank to be strictly lower:
+
+```sql
+ON CONFLICT (wa_message_id) DO UPDATE
+SET status = EXCLUDED.status,
+    status_rank = EXCLUDED.status_rank,
+    provider_timestamp = EXCLUDED.provider_timestamp,
+    updated_at = now()
+WHERE outbound_messages.status_rank < EXCLUDED.status_rank
+```
+
+A `read` that arrives before `delivered` stays `read`. A second `read` with the same provider timestamp does not insert another status row. The timestamp is stored and is not the ordering key: a `sent` with a later timestamp still loses to an existing `read`. The update does not touch `body`, so a confirmation text stays in place.
+
+The stub's local id looks like `wamid.local.<uuid>`. Status webhooks for that id, and status webhooks for an id this process never sent, both go through the same statement.
+
+### What "once" means here
+
+The inbox row and the booking row are committed in the handler transaction together with the stub's outbound insert. A crash before that commit re-runs the handler. The unique indexes make that re-run safe for the booking. A real HTTP call to Meta would not roll back with the database, so a replay could send the text twice. That is the outbox item in the production section. This project does not claim end-to-end exactly-once delivery to WhatsApp.
+
+## Inbox poller, and the alternative of `@Async`
+
+The request thread inserts the delivery and the deduped inbox row, then returns. A scheduled worker does the booking on a later tick.
+
+That costs one poll interval of latency (configured, default 200ms) and a cheap query when the inbox is empty. In return the accepted message is a committed row: the process can die after `200` and the worker will still see it, and `FOR UPDATE SKIP LOCKED` lets more than one worker claim without blocking each other.
+
+`@Async` hands the same work to another thread before the request returns, so the ack does not wait on the handler either, and it avoids the poll delay. The handoff is in memory. A crash after `200` and before that task runs drops the message, and Meta will not retry it, because the acknowledgement already succeeded. Two overlapping requests can also both pass an in-memory "have I seen this id" check. The database unique key would still be required. The inbox is the durable queue; the unique key is the idempotency lock. The ack stays fast because the request transaction does not book the slot and does not call the sender.
+
+## Run locally
+
+Docker and Java 21.
+
+```bash
+docker compose up -d
+./mvnw spring-boot:run
+```
+
+The compose file starts Postgres 16 on `localhost:5432` with database `booking`, user `booking`, password `booking`. Those match `application.yml`. The defaults below are for this local demo:
+
+| Setting | Default | Environment variable |
+| --- | --- | --- |
+| Verify token | `dev-verify-token` | `WHATSAPP_VERIFY_TOKEN` |
+| App secret | `dev-app-secret` | `WHATSAPP_APP_SECRET` |
+| Poll delay | `200` ms | `whatsapp.worker.poll-delay-ms` via Spring |
+| Batch size | `10` | `whatsapp.worker.batch-size` via Spring |
+
+Subscribe check:
+
+```bash
+curl -sS "http://localhost:8080/webhook?hub.mode=subscribe&hub.verify_token=dev-verify-token&hub.challenge=1158201447"
+```
+
+That prints `1158201447`.
+
+Book a slot. The signature is over the file bytes, and curl must send those same bytes (`--data-binary`):
+
+```bash
+export WHATSAPP_APP_SECRET=dev-app-secret
+cat > /tmp/wa-message.json <<'EOF'
+{"object":"whatsapp_business_account","entry":[{"id":"waba-1","changes":[{"field":"messages","value":{"messaging_product":"whatsapp","metadata":{"display_phone_number":"15550001111","phone_number_id":"pn-1"},"contacts":[{"profile":{"name":"Ada"},"wa_id":"15551230001"}],"messages":[{"from":"15551230001","id":"wamid.DEMO1","timestamp":"1735689600","type":"text","text":{"body":"confirm TUE-10"}}]}}]}]}
+EOF
+SIG=$(openssl dgst -sha256 -hmac "$WHATSAPP_APP_SECRET" -hex /tmp/wa-message.json | awk '{print $NF}')
+curl -sS -D - -o /tmp/wa-body.txt \
+  -H "Content-Type: application/json" \
+  -H "X-Hub-Signature-256: sha256=${SIG}" \
+  --data-binary @/tmp/wa-message.json \
+  http://localhost:8080/webhook
+```
+
+The response is `200` with an empty body. Within a poll or two the log shows a stub send (`Booked TUE-10...`). Posting the same file again logs `Duplicate waMessageId=wamid.DEMO1 ignored` and does not send a second confirmation.
+
+```bash
+docker compose exec postgres psql -U booking -d booking \
+  -c "SELECT wa_message_id, status FROM inbound_messages;" \
+  -c "SELECT s.code, c.wa_id FROM bookings b JOIN slots s ON s.id = b.slot_id JOIN customers c ON c.id = b.customer_id;"
+```
+
+A status callback for the stub's id (copy `wa_message_id` from `outbound_messages`) uses the same signature steps. `"status":"read"` then a later `"status":"sent"` leaves the row at `read`.
+
+Data lives in the `booking-data` volume. `docker compose down -v` drops it. Flyway reapplies the schema and the seed slots on the next boot.
+
+## Run the tests
+
+The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpine`; they do not use the compose database.
+
+```bash
+./mvnw verify
+```
+
+`./mvnw test` runs the same suite. GitHub Actions (`.github/workflows/ci.yml`) runs `./mvnw verify` on Java 21.
+
+| Test | What it pins |
+| --- | --- |
+| Sequential duplicate POST | Both calls return 200, two raw deliveries, one inbox row, one booking, one stub send |
+| 10 parallel identical POSTs | All 10 return 200, one inbox row reaches `PROCESSED`, one booking |
+| Double `confirm` | Two message ids, one booking, the second reply says it already exists |
+| Second customer, same slot | One booking, the second sender is told the slot is taken |
+| 10 parallel `tryInsert` calls | One winner, one row, no check-then-insert |
+| Status `sent` then `delivered` then `read` | The row follows that order |
+| `read`, then `delivered` and `sent` | Rank stays `read`, the confirmation body stays, a redelivered `read` is one status row |
+| `read` before `sent`, including a later `sent` timestamp | The row stays `read` |
+| Handler blocked on a latch | `POST` returns 200 in under 1.5s while the inbox row is still `PROCESSING`, then the booking completes |
+
+Unit tests cover the HMAC header (including a fixed test vector) and the status rank parse. They do not need Docker.
+
+## What I would add in production
+
+**Outbox.** `LoggingWhatsAppSender` inserts the outbound row in the same transaction as the booking. That is the right shape for a log line and the wrong shape for an HTTP call: the database connection would sit open across the Graph API, and a crash after Meta accepted the message and before this transaction committed would send the text again on retry. The booking transaction should insert an outbox row. A dispatcher sends after commit and stores the id Meta returns. Status webhooks then match that id. The `wamid.local.*` values exist because the stub has no provider response to save.
+
+**Retries, backoff, and a dead letter.** A handler exception marks the row `FAILED` on the first attempt. Transient failures (a deadlock, a dropped connection) should set `available_at` and stay eligible, with exponential backoff and a cap. Past the cap, a dead-letter status stays out of the poller until someone replays it. Rows left in `PROCESSING` by a crash need a reaper that returns a stale `claim_token` to `RECEIVED`, and that reaper has to respect the attempt cap so a poison message does not cycle forever.
+
+**Observability.** Logs already carry the WhatsApp message id on accept, duplicate, book, and failure, and they do not include the raw body. I would add the inbox depth, the age of the oldest `RECEIVED` row, signature failures, and handler failures, plus a trace that ties the HTTP span to the worker span with that message id. I would set an alert on age and on the failure count rather than guessing a threshold in this README.
+
+**Partitioning.** `webhook_deliveries` can be partitioned by month once the raw log is large. The dedupe tables should stay unpartitioned, or the partition key has to be part of the unique index. Postgres enforces a unique constraint on a partitioned table inside each partition. A unique index on `wa_message_id` alone would allow the same id into two months, and the duplicate would be processed twice.
+
+**Retention.** The raw JSON contains phone numbers and message text. Keep the dedupe key for as long as the provider can still retry that notification, and delete or blank the payload on a shorter timer. The request path already avoids logging the body; a production logger should keep that, and the app secret should come from a secret manager rather than the dev default in `application.yml`.
+
+The 1 MiB body cap and the `401` on a bad signature would stay. So would the unique indexes: more workers and a faster poll do not replace them.

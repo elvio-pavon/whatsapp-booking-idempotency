@@ -1,0 +1,26 @@
+server:
+  port: 8080
+  error:
+    include-message: never
+    include-stacktrace: never
+
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/booking
+    username: booking
+    password: booking
+    hikari:
+      maximum-pool-size: 20
+  flyway:
+    enabled: true
+
+whatsapp:
+  verify-token: ${WHATSAPP_VERIFY_TOKEN:dev-verify-token}
+  app-secret: ${WHATSAPP_APP_SECRET:dev-app-secret}
+  worker:
+    poll-delay-ms: 200
+    batch-size: 10
+
+logging:
+  level:
+    dev.booking.whatsapp: INFO

@@ -1,0 +1,11 @@
+logging:
+  level:
+    root: WARN
+    dev.booking.whatsapp: INFO
+
+whatsapp:
+  verify-token: test-verify-token
+  app-secret: test-app-secret
+  worker:
+    poll-delay-ms: 50
+    batch-size: 20
