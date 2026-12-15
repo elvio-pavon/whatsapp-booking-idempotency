@@ -4,6 +4,24 @@ A small appointment service that receives [WhatsApp Cloud API](https://developer
 
 Java 21, Spring Boot 3.5, Postgres 16, Flyway, Testcontainers. Outbound WhatsApp sends go through a `WhatsAppSender` interface. The only implementation logs the message and stores a local id. Nothing in this repo calls the Graph API.
 
+## The story: building and breaking it
+
+WhatsApp's Cloud API delivers webhooks at least once. Retries, duplicate deliveries, and out-of-order status updates are normal. In a booking bot, each of those can become a second booking. This demo handles that, and the reviews below are the attempts to break it.
+
+The accept path checks the HMAC over the raw request bytes with a constant-time compare, stores the delivery, and dedupes on the WhatsApp message id with a unique index, then returns 200. A worker processes the row afterward. Workers claim with `FOR UPDATE SKIP LOCKED` and a lease, so a crash does not leave the message claimed forever. Postgres allows one booking per slot, and delivery status only moves forward (`failed` is terminal). Concurrent duplicate posts are tested against Postgres in Testcontainers. The mechanics are in [The problem](#the-problem), [Design](#design), and [Run the tests](#run-the-tests).
+
+An independent code review ([`e76de07`](https://github.com/elvio-pavon/whatsapp-booking-idempotency/commit/e76de07dd33b74a972b02a9507af15147ac1e7af)) found that a message acknowledged just before a crash could stay `PROCESSING` forever, because the 200 was already sent and WhatsApp would not retry it. The claim is now a lease. Transient database errors are retried with backoff. After the attempt cap the row is `FAILED` and stays there. See [Process path](#process-path).
+
+An independent security review ([`3c57bcb`](https://github.com/elvio-pavon/whatsapp-booking-idempotency/commit/3c57bcb359cad1f5c33d201bf4eb437be6f1c862)) led to patched Tomcat, Jackson, and Postgres driver versions, Actions pinned to commit SHAs, weekly Dependabot updates, and CodeQL. Raw webhook bytes are purged after 30 days ([What I would add in production](#what-i-would-add-in-production)). CodeQL then flagged the subscription handshake for echoing `hub.challenge` straight back ([`e68af8c`](https://github.com/elvio-pavon/whatsapp-booking-idempotency/commit/e68af8c18c366d11898d5116d18921f6c8888174)). The response is now the decimal form of that challenge, and anything else is rejected.
+
+Idempotency here is not one unique key. It is the whole path: the ack, the crash, the retry, and the recovery.
+
+Further reading:
+
+- [WhatsApp Cloud API webhooks](https://developers.facebook.com/docs/whatsapp/cloud-api/guides/set-up-webhooks)
+- [Postgres `SELECT`, including `FOR UPDATE SKIP LOCKED`](https://www.postgresql.org/docs/current/sql-select.html)
+- [Stripe on idempotency](https://stripe.com/blog/idempotency)
+
 ## The problem
 
 Webhook providers deliver **at least once**. WhatsApp retries a notification when the endpoint does not answer `200`, and a timeout can produce a duplicate even after a successful handler: the work finished, the acknowledgement was lost, and the same message id shows up again. Those retries are often in flight together, so a check-then-insert (`SELECT` the id, then `INSERT` if missing) loses the race.
