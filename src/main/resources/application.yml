@@ -24,6 +24,10 @@ whatsapp:
     max-attempts: 5
     retry-backoff-ms: 500
 
+app:
+  retention:
+    raw-payload-days: 30
+
 logging:
   level:
     dev.booking.whatsapp: INFO

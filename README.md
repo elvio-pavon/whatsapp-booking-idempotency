@@ -15,7 +15,7 @@ Two separate guarantees fall out of that:
 
 ## What the bot does
 
-Seeded openings are `TUE-10`, `TUE-11`, `WED-09`, and `WED-15`. They are fixed rows, so the commands do not depend on today's date.
+With the `local` or `test` profile, Flyway also loads demo openings `TUE-10`, `TUE-11`, `WED-09`, and `WED-15` from `db/seed`. They are fixed rows, so the commands do not depend on today's date. A production boot, with only `db/migration`, creates the schema and does not insert those slots.
 
 | Text | Effect |
 | --- | --- |
@@ -185,11 +185,11 @@ docker compose exec postgres psql -U booking -d booking \
 
 A status callback for the stub's id (copy `wa_message_id` from `outbound_messages`) uses the same signature steps. `"status":"read"` then a later `"status":"sent"` leaves the row at `read`.
 
-Data lives in the `booking-data` volume. `docker compose down -v` drops it. Flyway reapplies the schema and the seed slots on the next boot.
+Data lives in the `booking-data` volume. `docker compose down -v` drops it. The next boot with the `local` profile reapplies the schema and the demo slots. Postgres is published only on `127.0.0.1:5432`.
 
 ## Run the tests
 
-The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpine`; they do not use the compose database. CI turns Ryuk off and pulls that image from the public ECR mirror, because the GitHub runner's route to Docker Hub timed out.
+The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpine`; they do not use the compose database. CI turns Ryuk off and pulls that image from the public ECR mirror, because the GitHub runner's route to Docker Hub timed out. CI also downloads the Maven distribution with curl before `./mvnw` runs. The stock wrapper tries wget first, and wget on the Ubuntu 26.04 runner exits before curl would be tried.
 
 ```bash
 ./mvnw verify
@@ -224,6 +224,6 @@ Unit tests cover the HMAC header (including a fixed test vector) and the status 
 
 **Partitioning.** `webhook_deliveries` can be partitioned by month once the raw log is large. The dedupe tables should stay unpartitioned, or the partition key has to be part of the unique index. Postgres enforces a unique constraint on a partitioned table inside each partition. A unique index on `wa_message_id` alone would allow the same id into two months, and the duplicate would be processed twice.
 
-**Retention.** `webhook_deliveries.raw_body` is the exact signed bytes and contains phone numbers and message text. `received_at` is indexed so a purge can delete or blank those bytes on a timer while keeping `wa_message_id` for as long as the provider can still retry. This demo does not run that purge. The app secret is required configuration, not a default in `application.yml`.
+**Retention.** A daily job (`app.retention.raw-payload-days`, default 30) deletes `webhook_deliveries` older than that and sets `raw_payload` to null on processed inbound and status rows. Rows that are still `RECEIVED`, `PROCESSING`, or `FAILED` keep their bytes. The message id and booking stay. What is still missing is a separate, longer hold for the dedupe key if you ever purge those rows too, and an operator view of what the job deleted. The app secret is required configuration, not a default in `application.yml`.
 
 The 1 MiB body cap and the `401` on a bad signature would stay. So would the unique indexes: more workers and a faster poll do not replace them.

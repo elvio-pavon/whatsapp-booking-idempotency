@@ -3,6 +3,8 @@
 spring:
   datasource:
     password: booking
+  flyway:
+    locations: classpath:db/migration,classpath:db/seed
 
 whatsapp:
   verify-token: dev-verify-token

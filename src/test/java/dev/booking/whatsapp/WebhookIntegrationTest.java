@@ -10,13 +10,16 @@ import dev.booking.whatsapp.booking.CustomerRepository;
 import dev.booking.whatsapp.booking.Replies;
 import dev.booking.whatsapp.inbox.MessageHandlingHook;
 import dev.booking.whatsapp.messaging.OutboundMessageRepository;
+import dev.booking.whatsapp.retention.RawPayloadRetentionJob;
 import dev.booking.whatsapp.webhook.IngressGate;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -61,6 +64,9 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
 
     @Autowired
     private OutboundMessageRepository outboundMessages;
+
+    @Autowired
+    private RawPayloadRetentionJob retention;
 
     @MockitoBean
     private MessageHandlingHook messageHandlingHook;
@@ -477,6 +483,56 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
         assertThat(row.status()).isEqualTo("read");
         assertThat(row.rank()).isEqualTo(3);
         assertThat(row.body()).isEqualTo(Replies.booked("TUE-10"));
+    }
+
+    @Test
+    void retentionClearsOldRawPayloadsAndKeepsRecentAndUnprocessedRows() {
+        Instant cutoff = Instant.now().minus(Duration.ofDays(30));
+        Timestamp old = Timestamp.from(cutoff.minus(Duration.ofDays(1)));
+        Timestamp recent = Timestamp.from(cutoff.plus(Duration.ofDays(1)));
+        byte[] payload = "{\"raw\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        jdbc.update(
+                "INSERT INTO webhook_deliveries (id, received_at, raw_body) VALUES (?, ?, ?)",
+                UUID.randomUUID(), old, payload);
+        jdbc.update(
+                "INSERT INTO webhook_deliveries (id, received_at, raw_body) VALUES (?, ?, ?)",
+                UUID.randomUUID(), recent, payload);
+        insertInbound("wamid.ret.old", "PROCESSED", old, payload);
+        insertInbound("wamid.ret.recent", "PROCESSED", recent, payload);
+        insertInbound("wamid.ret.open", "RECEIVED", old, payload);
+        jdbc.update("""
+                INSERT INTO status_updates (
+                    id, wa_message_id, status, status_rank, provider_timestamp,
+                    raw_payload, processing_status, received_at
+                ) VALUES (?, 'wamid.ret.status', 'sent', 1, 1, ?, 'PROCESSED', ?)
+                """, UUID.randomUUID(), payload, old);
+
+        assertThat(retention.purgeReceivedBefore(cutoff)).isEqualTo(3);
+
+        assertThat(count("SELECT count(*) FROM webhook_deliveries WHERE received_at < ?", old)).isZero();
+        assertThat(count("SELECT count(*) FROM webhook_deliveries")).isEqualTo(1);
+        assertThat(payloadOf("wamid.ret.old")).isNull();
+        assertThat(payloadOf("wamid.ret.recent")).isNotNull();
+        assertThat(payloadOf("wamid.ret.open")).isNotNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT raw_payload IS NULL FROM status_updates WHERE wa_message_id = 'wamid.ret.status'",
+                Boolean.class)).isTrue();
+    }
+
+    private void insertInbound(String wamid, String status, Timestamp receivedAt, byte[] payload) {
+        jdbc.update("""
+                INSERT INTO inbound_messages (
+                    id, wa_message_id, from_wa_id, text_body, raw_payload, status, received_at
+                ) VALUES (?, ?, '15550001999', 'hello', ?, ?, ?)
+                """, UUID.randomUUID(), wamid, payload, status, receivedAt);
+    }
+
+    private byte[] payloadOf(String wamid) {
+        return jdbc.queryForObject(
+                "SELECT raw_payload FROM inbound_messages WHERE wa_message_id = ?",
+                byte[].class,
+                wamid);
     }
 
     private HttpResponse<String> post(byte[] body) throws IOException, InterruptedException {
