@@ -123,8 +123,12 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
         HttpResponse<String> wrongMode = get(
                 "hub.mode=unsubscribe&hub.verify_token=" + VERIFY_TOKEN + "&hub.challenge=1158201447");
 
+        HttpResponse<String> markup = get(
+                "hub.mode=subscribe&hub.verify_token=" + VERIFY_TOKEN + "&hub.challenge=%3Cscript%3E");
+
         assertThat(wrongToken.statusCode()).isEqualTo(403);
         assertThat(wrongMode.statusCode()).isEqualTo(403);
+        assertThat(markup.statusCode()).isEqualTo(403);
     }
 
     @Test

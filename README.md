@@ -52,7 +52,7 @@ sequenceDiagram
 
 ### Accept path
 
-`GET /webhook` is the subscription handshake. It returns `hub.challenge` as `text/plain` when `hub.mode` is `subscribe` and `hub.verify_token` matches the configured token. Anything else is `403`.
+`GET /webhook` is the subscription handshake. It returns `hub.challenge` as `text/plain` when `hub.mode` is `subscribe`, `hub.verify_token` matches the configured token, and the challenge is a decimal integer. The response is that parsed number, not the raw query string. Anything else is `403`.
 
 `POST /webhook` reads the servlet input stream and checks `X-Hub-Signature-256`. The header is `sha256=` plus HMAC-SHA256 of those exact bytes, keyed with the app secret as a UTF-8 string. A missing or wrong signature is `401`, and the body is not stored. The comparison of the digest uses `MessageDigest.isEqual`.
 

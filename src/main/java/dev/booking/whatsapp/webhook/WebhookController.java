@@ -47,12 +47,13 @@ public class WebhookController {
             @RequestParam(name = "hub.verify_token", required = false) String token,
             @RequestParam(name = "hub.challenge", required = false) String challenge
     ) {
-        if (!"subscribe".equals(mode) || challenge == null || !tokenMatches(properties.verifyToken(), token)) {
+        String echoed = numericChallenge(challenge);
+        if (!"subscribe".equals(mode) || echoed == null || !tokenMatches(properties.verifyToken(), token)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         return ResponseEntity.ok()
                 .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
-                .body(challenge);
+                .body(echoed);
     }
 
     @PostMapping
@@ -78,6 +79,21 @@ public class WebhookController {
         }
         ingress.accept(body, parsed);
         return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Meta's handshake challenge is a decimal integer. Echoing the raw query
+     * string would reflect HTML into the response, so only a parsed number is returned.
+     */
+    private static String numericChallenge(String challenge) {
+        if (challenge == null || !challenge.matches("[0-9]{1,18}")) {
+            return null;
+        }
+        try {
+            return Long.toString(Long.parseLong(challenge));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     private static boolean tokenMatches(String expected, String provided) {
