@@ -6,20 +6,23 @@ server:
 
 spring:
   datasource:
-    url: jdbc:postgresql://localhost:5432/booking
-    username: booking
-    password: booking
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/booking}
+    username: ${SPRING_DATASOURCE_USERNAME:booking}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
     hikari:
       maximum-pool-size: 20
   flyway:
     enabled: true
 
 whatsapp:
-  verify-token: ${WHATSAPP_VERIFY_TOKEN:dev-verify-token}
-  app-secret: ${WHATSAPP_APP_SECRET:dev-app-secret}
+  verify-token: ${WHATSAPP_VERIFY_TOKEN:}
+  app-secret: ${WHATSAPP_APP_SECRET:}
   worker:
     poll-delay-ms: 200
     batch-size: 10
+    lease-seconds: 30
+    max-attempts: 5
+    retry-backoff-ms: 500
 
 logging:
   level:

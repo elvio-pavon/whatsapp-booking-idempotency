@@ -9,6 +9,7 @@ public record ClaimedStatus(
         String status,
         int statusRank,
         long providerTimestamp,
-        String recipientWaId
+        String recipientWaId,
+        int attemptCount
 ) {
 }

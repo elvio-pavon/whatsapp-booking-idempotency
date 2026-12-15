@@ -8,6 +8,7 @@ public record ClaimedInbound(
         String waMessageId,
         String fromWaId,
         String profileName,
-        String textBody
+        String textBody,
+        int attemptCount
 ) {
 }

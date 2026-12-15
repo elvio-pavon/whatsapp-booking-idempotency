@@ -1,0 +1,9 @@
+# Dev-only values. Activate with SPRING_PROFILES_ACTIVE=local.
+# The main profile has no app secret, verify token, or database password.
+spring:
+  datasource:
+    password: booking
+
+whatsapp:
+  verify-token: dev-verify-token
+  app-secret: dev-app-secret

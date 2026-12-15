@@ -16,16 +16,17 @@ public class BookingRepository {
     }
 
     /**
-     * Inserts a booking or does nothing when either unique index already holds the row.
+     * Inserts a booking or does nothing when {@code slot_id} is already taken.
      * There is no prior SELECT. Under READ COMMITTED a losing insert waits on the index,
-     * then returns empty once the winner has committed.
+     * then returns empty once the winner has committed. The caller reads that row to
+     * tell "already yours" from "taken by someone else".
      */
     @Transactional
     public Optional<UUID> tryInsert(UUID customerId, UUID slotId, String sourceWaMessageId) {
         return jdbc.sql("""
                 INSERT INTO bookings (id, customer_id, slot_id, source_wa_message_id)
                 VALUES (:id, :customerId, :slotId, :sourceWaMessageId)
-                ON CONFLICT DO NOTHING
+                ON CONFLICT (slot_id) DO NOTHING
                 RETURNING id
                 """)
                 .param("id", UUID.randomUUID())

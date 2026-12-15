@@ -22,7 +22,7 @@ public record WhatsAppProperties(String verifyToken, String appSecret, Worker wo
         return "WhatsAppProperties[verifyToken=****, appSecret=****, worker=" + worker + "]";
     }
 
-    public record Worker(int pollDelayMs, int batchSize) {
+    public record Worker(int pollDelayMs, int batchSize, int leaseSeconds, int maxAttempts, int retryBackoffMs) {
 
         public Worker {
             if (pollDelayMs < 0) {
@@ -30,6 +30,15 @@ public record WhatsAppProperties(String verifyToken, String appSecret, Worker wo
             }
             if (batchSize < 1) {
                 throw new IllegalArgumentException("whatsapp.worker.batch-size must be >= 1");
+            }
+            if (leaseSeconds < 1) {
+                throw new IllegalArgumentException("whatsapp.worker.lease-seconds must be >= 1");
+            }
+            if (maxAttempts < 1) {
+                throw new IllegalArgumentException("whatsapp.worker.max-attempts must be >= 1");
+            }
+            if (retryBackoffMs < 0) {
+                throw new IllegalArgumentException("whatsapp.worker.retry-backoff-ms must be >= 0");
             }
         }
     }

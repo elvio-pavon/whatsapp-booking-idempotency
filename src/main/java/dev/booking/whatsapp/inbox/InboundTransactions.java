@@ -2,6 +2,7 @@ package dev.booking.whatsapp.inbox;
 
 import dev.booking.whatsapp.booking.BookingService;
 import dev.booking.whatsapp.booking.IncomingText;
+import dev.booking.whatsapp.config.WhatsAppProperties;
 import dev.booking.whatsapp.messaging.WhatsAppSender;
 import java.util.Optional;
 import java.util.UUID;
@@ -19,22 +20,26 @@ public class InboundTransactions {
     private final BookingService bookingService;
     private final WhatsAppSender sender;
     private final MessageHandlingHook hook;
+    private final WhatsAppProperties properties;
 
     public InboundTransactions(
             InboundMessageRepository inboundMessages,
             BookingService bookingService,
             WhatsAppSender sender,
-            MessageHandlingHook hook
+            MessageHandlingHook hook,
+            WhatsAppProperties properties
     ) {
         this.inboundMessages = inboundMessages;
         this.bookingService = bookingService;
         this.sender = sender;
         this.hook = hook;
+        this.properties = properties;
     }
 
     @Transactional
     public Optional<ClaimedInbound> claim() {
-        return inboundMessages.claimNext(UUID.randomUUID());
+        WhatsAppProperties.Worker worker = properties.worker();
+        return inboundMessages.claimNext(UUID.randomUUID(), worker.maxAttempts(), worker.leaseSeconds());
     }
 
     @Transactional
@@ -50,6 +55,26 @@ public class InboundTransactions {
         int updated = inboundMessages.markProcessed(message.id(), message.claimToken());
         if (updated != 1) {
             throw new IllegalStateException("Inbound claim was lost for " + message.waMessageId());
+        }
+    }
+
+    @Transactional
+    public void scheduleRetry(ClaimedInbound message, RuntimeException error) {
+        long backoffMs = RetryPolicy.backoffMs(message.attemptCount(), properties.worker().retryBackoffMs());
+        log.warn(
+                "Retrying inbound waMessageId={} attempt={} backoffMs={}",
+                message.waMessageId(),
+                message.attemptCount(),
+                backoffMs
+        );
+        int updated = inboundMessages.scheduleRetry(
+                message.id(),
+                message.claimToken(),
+                backoffMs,
+                FailureMessages.rootMessage(error)
+        );
+        if (updated != 1) {
+            log.warn("Could not reschedule inbound waMessageId={}", message.waMessageId());
         }
     }
 

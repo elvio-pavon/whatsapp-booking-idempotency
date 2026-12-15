@@ -9,3 +9,6 @@ whatsapp:
   worker:
     poll-delay-ms: 50
     batch-size: 20
+    lease-seconds: 15
+    max-attempts: 3
+    retry-backoff-ms: 40

@@ -1,5 +1,6 @@
 package dev.booking.whatsapp.inbox;
 
+import dev.booking.whatsapp.config.WhatsAppProperties;
 import dev.booking.whatsapp.messaging.OutboundMessageRepository;
 import java.util.Optional;
 import java.util.UUID;
@@ -15,15 +16,22 @@ public class StatusTransactions {
 
     private final StatusUpdateRepository statusUpdates;
     private final OutboundMessageRepository outboundMessages;
+    private final WhatsAppProperties properties;
 
-    public StatusTransactions(StatusUpdateRepository statusUpdates, OutboundMessageRepository outboundMessages) {
+    public StatusTransactions(
+            StatusUpdateRepository statusUpdates,
+            OutboundMessageRepository outboundMessages,
+            WhatsAppProperties properties
+    ) {
         this.statusUpdates = statusUpdates;
         this.outboundMessages = outboundMessages;
+        this.properties = properties;
     }
 
     @Transactional
     public Optional<ClaimedStatus> claim() {
-        return statusUpdates.claimNext(UUID.randomUUID());
+        WhatsAppProperties.Worker worker = properties.worker();
+        return statusUpdates.claimNext(UUID.randomUUID(), worker.maxAttempts(), worker.leaseSeconds());
     }
 
     @Transactional
@@ -38,6 +46,27 @@ public class StatusTransactions {
         int updated = statusUpdates.markProcessed(status.id(), status.claimToken());
         if (updated != 1) {
             throw new IllegalStateException("Status claim was lost for " + status.waMessageId());
+        }
+    }
+
+    @Transactional
+    public void scheduleRetry(ClaimedStatus status, RuntimeException error) {
+        long backoffMs = RetryPolicy.backoffMs(status.attemptCount(), properties.worker().retryBackoffMs());
+        log.warn(
+                "Retrying status waMessageId={} status={} attempt={} backoffMs={}",
+                status.waMessageId(),
+                status.status(),
+                status.attemptCount(),
+                backoffMs
+        );
+        int updated = statusUpdates.scheduleRetry(
+                status.id(),
+                status.claimToken(),
+                backoffMs,
+                FailureMessages.rootMessage(error)
+        );
+        if (updated != 1) {
+            log.warn("Could not reschedule status waMessageId={}", status.waMessageId());
         }
     }
 

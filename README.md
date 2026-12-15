@@ -58,11 +58,11 @@ sequenceDiagram
 
 A valid body is parsed, then one transaction:
 
-1. Appends the raw JSON to `webhook_deliveries` (every attempt, including retries).
+1. Appends the raw request bytes to `webhook_deliveries` (every attempt, including retries). The column is `bytea`, so the stored value is the bytes that were signed, and a JSON `\u0000` does not fail the insert.
 2. Inserts each inbound message with `ON CONFLICT (wa_message_id) DO NOTHING`.
-3. Inserts each `sent` / `delivered` / `read` status with `ON CONFLICT (wa_message_id, status, provider_timestamp) DO NOTHING`.
+3. Inserts each `sent`, `delivered`, `read`, or `failed` status with `ON CONFLICT (wa_message_id, status, provider_timestamp) DO NOTHING`.
 
-The transaction commits, then the controller returns `200`. Malformed JSON is `400` and is not stored, so a truncated body can be retried. Status values outside `sent`, `delivered`, and `read` (for example `failed`) are ignored and do not fail the rest of the payload.
+The transaction commits, then the controller returns `200`. Malformed JSON is `400` and is not stored, so a truncated body can be retried. A bad timestamp or an unknown status on one item is skipped and logged. It does not reject the other items in the same body.
 
 There is no `SELECT` before those inserts. Two transactions that carry the same message id both try to insert; the unique index admits one row; the other statement affects zero rows and both requests still return `200`.
 
@@ -73,38 +73,38 @@ There is no `SELECT` before those inserts. Two transactions that carry the same 
 ```sql
 WITH next AS (
     SELECT id FROM inbound_messages
-    WHERE status = 'RECEIVED'
+    WHERE attempt_count < :maxAttempts
+      AND (
+        (status = 'RECEIVED' AND available_at <= now())
+        OR (status = 'PROCESSING' AND locked_at < now() - make_interval(secs => :leaseSeconds))
+      )
     ORDER BY received_at, id
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
 UPDATE inbound_messages AS m
-SET status = 'PROCESSING', claim_token = :token, attempt_count = m.attempt_count + 1
+SET status = 'PROCESSING', claim_token = :token, attempt_count = m.attempt_count + 1, locked_at = now()
 FROM next
 WHERE m.id = next.id
 ```
 
-The claim transaction commits before the handler runs. The handler transaction books the slot, writes the outbound stub row, and marks the inbox row `PROCESSED` only if `claim_token` still matches. `SKIP LOCKED` is what makes a second worker safe: it will not block on a row another worker already claimed.
+The claim is a lease (`locked_at`, default 30 seconds). A crash after the claim leaves the row `PROCESSING`; the next poll takes it back once the lease expires, until `attempt_count` hits the cap (default 5). Past the cap the row is marked `FAILED` and left there. `SKIP LOCKED` is what makes a second worker safe: it will not block on a row another worker already claimed.
 
-If the handler throws, that transaction rolls back (no booking, no outbound row) and a follow-up transaction marks the inbox row `FAILED`. The poller does not pick `FAILED` rows up again. A crash after the claim and before either of those commits leaves the row in `PROCESSING`.
+The handler transaction books the slot, writes the outbound stub row, and marks the inbox row `PROCESSED` only if `claim_token` still matches. If it throws, that transaction rolls back (no booking, no outbound row). A transient data-access error (deadlock, lost connection) puts the row back to `RECEIVED` with `available_at = now() + backoff`. Any other error, or a transient error after the attempt cap, marks the row `FAILED`.
 
 ### Booking rules
 
-`bookings` has two unique constraints:
-
-- `(customer_id, slot_id)` so a retried `confirm` for the same person and slot cannot insert a second row
-- `(slot_id)` so two people cannot hold the same opening
-
-The insert is `ON CONFLICT DO NOTHING` with no conflict target, because either index may be the one that fires. The loser then reads the winning row. The same customer gets "you already have this"; a different customer gets "already booked". A customer can still hold two different slots.
+`bookings` has one uniqueness rule: `UNIQUE (slot_id)`. One opening can be held only once, so a retried `confirm` for that slot cannot insert a second row either. The insert is `ON CONFLICT (slot_id) DO NOTHING`. The loser reads the winning row. The same customer gets "you already have this"; a different customer gets "already booked". A customer can still hold two different slots. A composite `(customer_id, slot_id)` index would only matter if a slot could hold more than one booking, and this model does not do that.
 
 ### Status rules
 
 ```mermaid
 flowchart LR
     sent["sent rank 1"] --> delivered["delivered rank 2"] --> read["read rank 3"]
+    failed["failed rank 4, terminal"]
 ```
 
-`outbound_messages.status_rank` moves only upward. The write is an insert, or an update whose `WHERE` clause requires the stored rank to be strictly lower:
+`outbound_messages.status_rank` moves only upward. `failed` outranks `read`, so once a message is failed a later `sent`, `delivered`, or `read` does not clear it. The write is an insert, or an update whose `WHERE` clause requires the stored rank to be strictly lower:
 
 ```sql
 ON CONFLICT (wa_message_id) DO UPDATE
@@ -137,17 +137,20 @@ Docker and Java 21.
 
 ```bash
 docker compose up -d
-./mvnw spring-boot:run
+SPRING_PROFILES_ACTIVE=local ./mvnw spring-boot:run
 ```
 
-The compose file starts Postgres 16 on `localhost:5432` with database `booking`, user `booking`, password `booking`. Those match `application.yml`. The defaults below are for this local demo:
+The compose file starts Postgres 16 on `localhost:5432` with database `booking`, user `booking`, password `booking`. `application.yml` does not embed that password or the WhatsApp secrets: the process refuses to start until `WHATSAPP_VERIFY_TOKEN` and `WHATSAPP_APP_SECRET` are set. The `local` profile (`application-local.yml`) supplies the dev values below. Set the same variables yourself if you do not want that profile.
 
-| Setting | Default | Environment variable |
+| Setting | Local profile | Environment variable |
 | --- | --- | --- |
 | Verify token | `dev-verify-token` | `WHATSAPP_VERIFY_TOKEN` |
 | App secret | `dev-app-secret` | `WHATSAPP_APP_SECRET` |
+| Database password | `booking` | `SPRING_DATASOURCE_PASSWORD` |
 | Poll delay | `200` ms | `whatsapp.worker.poll-delay-ms` via Spring |
-| Batch size | `10` | `whatsapp.worker.batch-size` via Spring |
+| Claim lease | `30` s | `whatsapp.worker.lease-seconds` via Spring |
+| Attempt cap | `5` | `whatsapp.worker.max-attempts` via Spring |
+| Retry backoff | `500` ms, doubling | `whatsapp.worker.retry-backoff-ms` via Spring |
 
 Subscribe check:
 
@@ -204,7 +207,10 @@ The tests need a running Docker daemon. Testcontainers starts `postgres:16-alpin
 | Status `sent` then `delivered` then `read` | The row follows that order |
 | `read`, then `delivered` and `sent` | Rank stays `read`, the confirmation body stays, a redelivered `read` is one status row |
 | `read` before `sent`, including a later `sent` timestamp | The row stays `read` |
-| Handler blocked on a latch | `POST` returns 200 in under 1.5s while the inbox row is still `PROCESSING`, then the booking completes |
+| Handler blocked on a latch | `POST` returns 200 while the inbox row is still `PROCESSING`, then the booking completes |
+| Stale `PROCESSING` lease | A row locked two hours ago is processed once |
+| Transient data-access error | The row is retried, then one booking is created |
+| Permanent handler error | The row is `FAILED`, with no booking and no outbound row |
 
 Unit tests cover the HMAC header (including a fixed test vector) and the status rank parse. They do not need Docker.
 
@@ -212,12 +218,12 @@ Unit tests cover the HMAC header (including a fixed test vector) and the status 
 
 **Outbox.** `LoggingWhatsAppSender` inserts the outbound row in the same transaction as the booking. That is the right shape for a log line and the wrong shape for an HTTP call: the database connection would sit open across the Graph API, and a crash after Meta accepted the message and before this transaction committed would send the text again on retry. The booking transaction should insert an outbox row. A dispatcher sends after commit and stores the id Meta returns. Status webhooks then match that id. The `wamid.local.*` values exist because the stub has no provider response to save.
 
-**Retries, backoff, and a dead letter.** A handler exception marks the row `FAILED` on the first attempt. Transient failures (a deadlock, a dropped connection) should set `available_at` and stay eligible, with exponential backoff and a cap. Past the cap, a dead-letter status stays out of the poller until someone replays it. Rows left in `PROCESSING` by a crash need a reaper that returns a stale `claim_token` to `RECEIVED`, and that reaper has to respect the attempt cap so a poison message does not cycle forever.
+**Retries, backoff, and a dead letter.** Transient data-access errors are already rescheduled with exponential backoff until `max-attempts`, and a stale `PROCESSING` lease is claimed again until that same cap. Past the cap the row is `FAILED`. What is still missing is jitter, a separate error class for "Meta returned 429", and a way for an operator to replay a dead letter without a SQL update.
 
-**Observability.** Logs already carry the WhatsApp message id on accept, duplicate, book, and failure, and they do not include the raw body. I would add the inbox depth, the age of the oldest `RECEIVED` row, signature failures, and handler failures, plus a trace that ties the HTTP span to the worker span with that message id. I would set an alert on age and on the failure count rather than guessing a threshold in this README.
+**Observability.** Logs carry the WhatsApp message id on accept, duplicate, book, and failure. The stub logs that id and does not log the phone number or the message text. I would add the inbox depth, the age of the oldest `RECEIVED` row, signature failures, and handler failures, plus a trace that ties the HTTP span to the worker span with that message id. I would set an alert on age and on the failure count rather than guessing a threshold in this README.
 
 **Partitioning.** `webhook_deliveries` can be partitioned by month once the raw log is large. The dedupe tables should stay unpartitioned, or the partition key has to be part of the unique index. Postgres enforces a unique constraint on a partitioned table inside each partition. A unique index on `wa_message_id` alone would allow the same id into two months, and the duplicate would be processed twice.
 
-**Retention.** The raw JSON contains phone numbers and message text. Keep the dedupe key for as long as the provider can still retry that notification, and delete or blank the payload on a shorter timer. The request path already avoids logging the body; a production logger should keep that, and the app secret should come from a secret manager rather than the dev default in `application.yml`.
+**Retention.** `webhook_deliveries.raw_body` is the exact signed bytes and contains phone numbers and message text. `received_at` is indexed so a purge can delete or blank those bytes on a timer while keeping `wa_message_id` for as long as the provider can still retry. This demo does not run that purge. The app secret is required configuration, not a default in `application.yml`.
 
 The 1 MiB body cap and the `401` on a bad signature would stay. So would the unique indexes: more workers and a faster poll do not replace them.

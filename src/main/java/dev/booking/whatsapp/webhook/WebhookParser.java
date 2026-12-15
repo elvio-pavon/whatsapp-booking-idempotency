@@ -71,11 +71,11 @@ public class WebhookParser {
         }
         String type = blank(message.type()) ? "unknown" : message.type();
         return Optional.of(new ParsedMessage(
-                message.id().trim(),
-                message.from().trim(),
-                names.get(message.from().trim()),
+                noNul(message.id().trim()),
+                noNul(message.from().trim()),
+                noNul(names.get(message.from().trim())),
                 type,
-                text,
+                noNul(text),
                 epochOrNull(message.timestamp())
         ));
     }
@@ -90,16 +90,18 @@ public class WebhookParser {
             log.info("Ignoring unsupported status value '{}'", status.status());
             return Optional.empty();
         }
-        if (blank(status.timestamp())) {
-            throw new MalformedPayloadException("Status timestamp is missing");
+        Long epoch = epochOrNull(status.timestamp());
+        if (epoch == null) {
+            log.warn("Skipping status with a missing or invalid timestamp waMessageId={}", status.id());
+            return Optional.empty();
         }
         DeliveryStatus deliveryStatus = parsed.get();
         return Optional.of(new ParsedStatus(
-                status.id().trim(),
+                noNul(status.id().trim()),
                 deliveryStatus.token(),
                 deliveryStatus.rank(),
-                epoch(status.timestamp()),
-                blank(status.recipientId()) ? null : status.recipientId().trim()
+                epoch,
+                blank(status.recipientId()) ? null : noNul(status.recipientId().trim())
         ));
     }
 
@@ -109,7 +111,7 @@ public class WebhookParser {
             if (contact == null || blank(contact.waId()) || contact.profile() == null || blank(contact.profile().name())) {
                 continue;
             }
-            names.put(contact.waId().trim(), contact.profile().name().trim());
+            names.put(noNul(contact.waId().trim()), noNul(contact.profile().name().trim()));
         }
         return names;
     }
@@ -118,15 +120,19 @@ public class WebhookParser {
         if (blank(timestamp)) {
             return null;
         }
-        return epoch(timestamp);
-    }
-
-    private static long epoch(String timestamp) {
         try {
             return Long.parseLong(timestamp.trim());
         } catch (NumberFormatException ex) {
-            throw new MalformedPayloadException("Timestamp is not a unix second");
+            return null;
         }
+    }
+
+    /** Postgres text columns reject U+0000. The raw bytea column keeps the original bytes. */
+    private static String noNul(String value) {
+        if (value == null || value.indexOf('\0') < 0) {
+            return value;
+        }
+        return value.replace("\u0000", "");
     }
 
     private static boolean blank(String value) {

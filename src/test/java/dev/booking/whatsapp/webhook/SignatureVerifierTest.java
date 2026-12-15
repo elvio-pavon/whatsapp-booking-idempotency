@@ -53,7 +53,7 @@ class SignatureVerifierTest {
         return new SignatureVerifier(new WhatsAppProperties(
                 "token",
                 secret,
-                new WhatsAppProperties.Worker(200, 10)
+                new WhatsAppProperties.Worker(200, 10, 30, 5, 500)
         ));
     }
 }

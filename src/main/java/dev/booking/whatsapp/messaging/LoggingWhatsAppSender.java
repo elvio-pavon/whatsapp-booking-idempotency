@@ -20,7 +20,7 @@ public class LoggingWhatsAppSender implements WhatsAppSender {
     public String sendText(String toWaId, String body) {
         String waMessageId = "wamid.local." + UUID.randomUUID();
         outboundMessages.insertSent(waMessageId, toWaId, body);
-        log.info("WhatsApp stub send wamid={} to={} body={}", waMessageId, toWaId, body);
+        log.info("WhatsApp stub send wamid={}", waMessageId);
         return waMessageId;
     }
 }

@@ -1,6 +1,5 @@
 package dev.booking.whatsapp.inbox;
 
-import dev.booking.whatsapp.db.Jsonb;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -14,13 +13,13 @@ public class WebhookDeliveryRepository {
         this.jdbc = jdbc;
     }
 
-    public void insert(String rawBody) {
+    public void insert(byte[] rawBody) {
         jdbc.sql("""
                 INSERT INTO webhook_deliveries (id, raw_body)
                 VALUES (:id, :rawBody)
                 """)
                 .param("id", UUID.randomUUID())
-                .param("rawBody", Jsonb.of(rawBody))
+                .param("rawBody", rawBody)
                 .update();
     }
 }

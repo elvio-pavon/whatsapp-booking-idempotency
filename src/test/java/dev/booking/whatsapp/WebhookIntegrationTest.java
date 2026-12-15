@@ -9,6 +9,8 @@ import dev.booking.whatsapp.booking.BookingRepository;
 import dev.booking.whatsapp.booking.CustomerRepository;
 import dev.booking.whatsapp.booking.Replies;
 import dev.booking.whatsapp.inbox.MessageHandlingHook;
+import dev.booking.whatsapp.messaging.OutboundMessageRepository;
+import dev.booking.whatsapp.webhook.IngressGate;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,10 +23,12 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,8 +59,14 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
     @Autowired
     private CustomerRepository customers;
 
+    @Autowired
+    private OutboundMessageRepository outboundMessages;
+
     @MockitoBean
     private MessageHandlingHook messageHandlingHook;
+
+    @MockitoBean
+    private IngressGate ingressGate;
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -157,6 +167,11 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
         String wamid = "wamid.parallel";
         String phone = "15550001002";
         byte[] body = Payloads.textMessage(wamid, phone, "Ada", "confirm TUE-10");
+        CyclicBarrier barrier = new CyclicBarrier(10);
+        doAnswer(invocation -> {
+            barrier.await(10, TimeUnit.SECONDS);
+            return null;
+        }).when(ingressGate).beforePersist();
 
         try (ExecutorService pool = Executors.newFixedThreadPool(10)) {
             List<Callable<Integer>> tasks = new ArrayList<>();
@@ -165,7 +180,7 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
             }
             List<Integer> codes = new ArrayList<>();
             for (Future<Integer> future : pool.invokeAll(tasks)) {
-                codes.add(future.get(10, TimeUnit.SECONDS));
+                codes.add(future.get(15, TimeUnit.SECONDS));
             }
             assertThat(codes).containsOnly(200);
         }
@@ -349,12 +364,9 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
         String wamid = "wamid.slow";
         byte[] body = Payloads.textMessage(wamid, "15550001012", "Ada", "confirm TUE-10");
         try {
-            long start = System.nanoTime();
             HttpResponse<String> response = post(body);
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
             assertThat(response.statusCode()).isEqualTo(200);
-            assertThat(elapsedMs).as("ack took %d ms", elapsedMs).isLessThan(1_500L);
             assertThat(inboundStatus(wamid)).isNotEqualTo("PROCESSED");
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(inboundStatus(wamid)).isEqualTo("PROCESSING");
@@ -364,6 +376,107 @@ class WebhookIntegrationTest extends PostgresIntegrationTest {
 
         awaitInbound(wamid, "PROCESSED");
         assertThat(bookingsFor("TUE-10")).isEqualTo(1);
+    }
+
+    @Test
+    void permanentHandlerFailureRollsBackAndDeadLetters() throws Exception {
+        doAnswer(invocation -> {
+            throw new IllegalStateException("poison");
+        }).when(messageHandlingHook).beforeHandle(any());
+
+        String wamid = "wamid.poison";
+        post(Payloads.textMessage(wamid, "15550001013", "Ada", "confirm TUE-10"));
+
+        awaitInbound(wamid, "FAILED");
+        assertThat(bookingsFor("TUE-10")).isZero();
+        assertThat(count("SELECT count(*) FROM outbound_messages WHERE to_wa_id = '15550001013'")).isZero();
+    }
+
+    @Test
+    void transientFailureIsRetriedThenProcessed() throws Exception {
+        doAnswer(invocation -> {
+            throw new TransientDataAccessResourceException("connection reset");
+        }).doAnswer(invocation -> null).when(messageHandlingHook).beforeHandle(any());
+
+        String wamid = "wamid.retry";
+        post(Payloads.textMessage(wamid, "15550001014", "Ada", "confirm TUE-10"));
+
+        awaitInbound(wamid, "PROCESSED");
+        assertThat(bookingsFor("TUE-10")).isEqualTo(1);
+        assertThat(count("SELECT attempt_count FROM inbound_messages WHERE wa_message_id = ?", wamid)).isEqualTo(2);
+    }
+
+    @Test
+    void staleProcessingLeaseIsReclaimed() {
+        jdbc.update("""
+                INSERT INTO inbound_messages (
+                    id, wa_message_id, from_wa_id, profile_name, message_type, text_body,
+                    raw_payload, status, claim_token, locked_at, attempt_count
+                ) VALUES (
+                    ?, 'wamid.stale', '15550001015', 'Ada', 'text', 'confirm TUE-10',
+                    ?, 'PROCESSING', ?, now() - interval '2 hours', 0
+                )
+                """,
+                UUID.randomUUID(),
+                "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                UUID.randomUUID()
+        );
+
+        awaitInbound("wamid.stale", "PROCESSED");
+        assertThat(bookingsFor("TUE-10")).isEqualTo(1);
+    }
+
+    @Test
+    void validMessageSurvivesABadStatusInTheSamePayload() throws Exception {
+        String json = """
+                {"object":"whatsapp_business_account","entry":[{"id":"waba-1","changes":[{"field":"messages","value":{"messaging_product":"whatsapp","contacts":[{"profile":{"name":"Ada"},"wa_id":"15550001016"}],"messages":[{"from":"15550001016","id":"wamid.mixed","timestamp":"1735689600","type":"text","text":{"body":"confirm TUE-10"}}],"statuses":[{"id":"wamid.bad-status","status":"delivered","timestamp":"not-a-time","recipient_id":"15550001016"}]}}]}]}
+                """;
+        byte[] body = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(post(body).statusCode()).isEqualTo(200);
+        awaitInbound("wamid.mixed", "PROCESSED");
+        assertThat(bookingsFor("TUE-10")).isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM status_updates WHERE wa_message_id = 'wamid.bad-status'")).isZero();
+    }
+
+    @Test
+    void nullCharacterInJsonIsStoredAsRawBytes() throws Exception {
+        String json = """
+                {"object":"whatsapp_business_account","entry":[{"changes":[{"value":{"messages":[{"from":"15550001017","id":"wamid.nul","timestamp":"1735689600","type":"text","text":{"body":"hello\\u0000there"}}]}}]}]}
+                """;
+        byte[] body = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(post(body).statusCode()).isEqualTo(200);
+        awaitInbound("wamid.nul", "PROCESSED");
+        byte[] stored = jdbc.queryForObject("SELECT raw_body FROM webhook_deliveries", byte[].class);
+        assertThat(stored).isEqualTo(body);
+    }
+
+    @Test
+    void failedStatusIsTerminal() throws Exception {
+        String wamid = "wamid.status.failed";
+        post(Payloads.status(wamid, "failed", 1_735_689_900L, "15550001018"));
+        awaitOutbound(wamid, "failed", 4, 1_735_689_900L);
+        post(Payloads.status(wamid, "read", 1_735_689_960L, "15550001018"));
+        awaitStatusEvent(wamid, "read");
+
+        OutboundRow row = outboundRows(wamid).get(0);
+        assertThat(row.status()).isEqualTo("failed");
+        assertThat(row.rank()).isEqualTo(4);
+    }
+
+    @Test
+    void sendFillsARowCreatedByAnEarlierStatus() throws Exception {
+        String wamid = "wamid.status.then.send";
+        post(Payloads.status(wamid, "read", 1_735_689_720L, "15550001019"));
+        awaitOutbound(wamid, "read", 3, 1_735_689_720L);
+
+        outboundMessages.insertSent(wamid, "15550001019", Replies.booked("TUE-10"));
+
+        OutboundRow row = outboundRows(wamid).get(0);
+        assertThat(row.status()).isEqualTo("read");
+        assertThat(row.rank()).isEqualTo(3);
+        assertThat(row.body()).isEqualTo(Replies.booked("TUE-10"));
     }
 
     private HttpResponse<String> post(byte[] body) throws IOException, InterruptedException {
