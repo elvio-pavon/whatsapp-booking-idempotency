@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Prefetch Maven distribution
+        run: .github/scripts/prefetch-maven.sh
+      - name: Build and test
+        env:
+          # The runner's route to Docker Hub timed out pulling Ryuk. The job VM
+          # is thrown away, so Ryuk is unused, and Postgres comes from the public ECR mirror.
+          TESTCONTAINERS_RYUK_DISABLED: true
+          TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: public.ecr.aws/docker/library/
+        run: ./mvnw -B -ntp verify
